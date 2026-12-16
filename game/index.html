@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NINTHBELL — every step rings</title>
+<style>
+  body { margin:0; background:#241a12; display:flex; align-items:center; justify-content:center; min-height:100vh; }
+  canvas { box-shadow:0 18px 60px rgba(0,0,0,.55); }
+</style>
+</head>
+<body>
+<canvas id="c" width="1024" height="640"></canvas>
+<script src="campaign.js"></script>
+<script>
+'use strict';
+const NB = window.NINTHBELL, T = NB.totals();
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 1024, H = 640;
+const TOWER = { x: 16, y: 64, w: 724, h: 476 };      // play field
+const FLOOR_H = TOWER.h / 4;
+const KIND_COLOR = { listener:'#7a4a8c', watcher:'#b8862b', keeper:'#4a6b8c', ringer:'#8c4a4a', sweeper:'#5d7a4a', tuner:'#2b7a7a', anselm:'#8c1f2f' };
+
+// ---------- state ----------
+const S = {
+  tower: 6, time: 0, tollOffset: 6.2, heat: 34, purse: 265, carried: 0,
+  ropeCut: false, sandbagTolls: 0, falseTollUntil: -1, msg: '', msgUntil: 0,
+  owned: { felt: true }, caught: 0, banked: 0, heard: false, seenEver: false,
+  tollsUsed: 0, over: false, won: false, pebble: null, stars: 0
+};
+let tower, guards, player, loot;
+function floorY(f) { return TOWER.y + TOWER.h - (f + 1) * FLOOR_H; }       // top of band
+function slabY(f) { return floorY(f) + FLOOR_H - 16; }                    // walking surface
+function surfaceAt(f, x) {
+  const rel = Math.max(0, Math.min(0.999, (x - TOWER.x) / TOWER.w));
+  return tower.floors[f].strips[Math.floor(rel * 4)];
+}
+function loadTower(i, keepPurse) {
+  S.tower = i; tower = NB.CAMPAIGN[i];
+  S.ropeCut = false; S.sandbagTolls = 0; S.falseTollUntil = -1; S.heat = Math.min(S.heat, 40);
+  S.carried = 0; S.heard = false; S.seenEver = false; S.tollsUsed = 0; S.over = false; S.won = false;
+  if (!keepPurse) S.purse = 265;
+  player = { x: TOWER.x + 46, floor: 0, dir: 1, mode: 'still', climb: 0 };
+  guards = tower.guards.map(g => ({
+    kind: g.kind, floor: g.floor, x: TOWER.x + g.x * TOWER.w, dir: g.dir,
+    suspicion: 0, state: 'patrol', tx: 0, memory: 0, phase: Math.random() * 6
+  }));
+  loot = [
+    { x: TOWER.x + TOWER.w * 0.55, floor: 2, value: tower.reliquary, label: 'RELIQUARY $' + tower.reliquary, taken: false, big: true },
+    { x: TOWER.x + TOWER.w * 0.30, floor: 1, value: Math.round(tower.silver / 2), label: 'SILVER', taken: false },
+    { x: TOWER.x + TOWER.w * 0.72, floor: 3, value: tower.silver - Math.round(tower.silver / 2), label: 'SILVER', taken: false }
+  ];
+  say('Tower ' + (i + 1) + ' — ' + tower.name + '. Cross in the toll. Silence is theirs.');
+}
+function say(m) { S.msg = m; S.msgUntil = S.time + 4.5; }
+function phase() {
+  if (S.time < S.falseTollUntil) return { masked: true, label: 'FALSE TOLL — MOVE, THE TUNER KNOWS', frac: 0.4, untilToll: 0 };
+  return NB.tollPhase(S.time + S.tollOffset, tower.tollCycle, S.ropeCut, S.sandbagTolls);
+}
+const keys = {};
+addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; onKey(e.key.toLowerCase()); });
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+function ropeX() { return TOWER.x + TOWER.w - 88; }
+function nearRope() { return player.floor === 3 && Math.abs(player.x - ropeX()) < 70; }
+function onKey(k) {
+  if (S.over) { if (k === 'r') loadTower(S.tower, true); if (k === 'n' && S.won) loadTower(Math.min(13, S.tower + 1), true); return; }
+  if (k >= '1' && k <= '6') {
+    const tool = NB.TOOLS[+k - 1], r = NB.buyTool(S.purse, tool.id, S.owned);
+    if (r.ok) { S.purse = r.purse; S.owned[tool.id] = true; say('Bought ' + tool.name + ' for $' + tool.price + '.'); }
+    else say(tool.name + ': ' + r.reason + ' ($' + tool.price + ').');
+  }
+  if (k === 'q') { // false toll: at the rope free, anywhere with the fork
+    if (S.ropeCut) { say('The rope is cut. No toll will come.'); return; }
+    if (!nearRope() && !S.owned.fork) { say('Ring a false toll at the rope (top floor), or buy the tuning fork.'); return; }
+    const r = NB.falseToll({ hasTuner: guards.some(g => g.kind === 'tuner') });
+    S.falseTollUntil = S.time + 3.5; S.heat += r.heatDelta; S.tollsUsed++;
+    guards.forEach(g => { if (g.kind === 'keeper' || g.kind === 'ringer') { g.state = 'investigate'; g.tx = ropeX(); g.floor = 3; } if (g.kind === 'tuner') { g.state = 'investigate'; g.tx = player.x; g.floor = player.floor; g.suspicion = Math.max(g.suspicion, 0.55); } });
+    say('FALSE TOLL — masked for 3.5s. The keeper comes to the rope. Heat +' + r.heatDelta + '%.');
+  }
+  if (k === 'f') { // cut the rope
+    if (!nearRope()) { say('Cut the rope at the bell rope, top floor.'); return; }
+    if (S.ropeCut) { say('Already cut. The silence is permanent.'); return; }
+    const r = NB.cutRope({ sandbag: !!S.owned.sandbag, muffle: !!S.owned.muffle });
+    S.ropeCut = true; S.sandbagTolls = r.tollsLeft; S.carried += r.gain; S.heat += r.heatDelta;
+    if (S.owned.muffle) S.owned.muffle = false;
+    guards.forEach(g => { g.state = 'hunt'; g.suspicion = Math.max(g.suspicion, r.noiseBurst ? 0.6 : 0.3); });
+    say('ROPE CUT +$' + r.gain + ' clapper — ' + (r.tollsLeft ? 'the sandbag tolls twice more, then silence.' : 'no toll will ever mask you again. They hunt.'));
+  }
+  if (k === 'g' && S.owned.pebbles) {
+    const px = player.x + player.dir * 190;
+    S.pebble = { x: px, floor: player.floor, until: S.time + 2.5 };
+    if (!phase().masked) guards.forEach(g => { if (g.floor === player.floor && Math.abs(g.x - px) < NB.KINDS[g.kind].hear + 60) { g.state = 'investigate'; g.tx = px; } });
+    say('A pebble lands — a false footstep, over there.');
+  }
+  if (k === 'e') { // exit door, top floor left
+    if (!(player.floor === 3 && player.x < TOWER.x + 92)) { say('The door is top floor, far left. Hold your nerve until then.'); return; }
+    const maxS = Math.max(0, ...guards.map(g => g.suspicion));
+    const r = NB.exitOutcome({ seen: guards.some(g => g.sees), maxSuspicion: maxS, carried: S.carried });
+    if (r.caught) { caught('Caught on the threshold — the $' + r.dropped + ' drops. Blind pressing loses.'); }
+    else {
+      S.banked += r.banked; S.purse += r.banked; S.won = true; S.over = true;
+      S.stars = 1 + (S.seenEver ? 0 : 1) + (S.heard ? 0 : 1);
+      say('Out unseen. Banked $' + r.banked + ' · ' + S.stars + '/3 stars. N next tower.');
+    }
+  }
+  if (k === 'r') loadTower(S.tower, true);
+}
+function caught(why) {
+  S.caught++; S.heat = Math.min(100, S.heat + 18);
+  say(why + ' Dropped $' + S.carried + '. Back to the stair foot.');
+  S.carried = 0; player.x = TOWER.x + 46; player.floor = 0;
+  guards.forEach(g => { g.suspicion = Math.min(g.suspicion, 0.35); g.state = 'patrol'; });
+}
+
+// ---------- simulation ----------
+let last = performance.now();
+function step(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!S.over) { S.time += dt; simulate(dt); }
+  draw();
+  requestAnimationFrame(step);
+}
+function simulate(dt) {
+  const ph = phase();
+  // player movement
+  const sneak = keys['shift'], left = keys['a'] || keys['arrowleft'], right = keys['d'] || keys['arrowright'];
+  const up = keys['w'] || keys['arrowup'], down = keys['s'] || keys['arrowdown'];
+  const ladderX = TOWER.x + tower.floors[player.floor].ladderX * TOWER.w;
+  player.mode = 'still';
+  if ((up || down) && Math.abs(player.x - ladderX) < 26) {
+    const nf = player.floor + (up ? 1 : -1);
+    if (nf >= 0 && nf <= 3 && player.climb <= 0) {
+      player.floor = nf; player.climb = 0.45; player.mode = 'walk';
+      if (!S.owned.oil && !ph.masked) noiseBurst(player.x, player.floor, 120, 'The ladder creaks.');
+    }
+  } else if (left || right) {
+    player.dir = right ? 1 : -1;
+    player.mode = sneak ? 'sneak' : (keys[' '] ? 'run' : 'walk');
+    const sp = player.mode === 'sneak' ? 62 : player.mode === 'run' ? 215 : 128;
+    player.x = Math.max(TOWER.x + 22, Math.min(TOWER.x + TOWER.w - 22, player.x + player.dir * sp * dt));
+  }
+  player.climb = Math.max(0, player.climb - dt);
+  const surf = surfaceAt(player.floor, player.x);
+  player.surface = surf;
+  player.noise = NB.noiseRadius(surf, player.mode, !!S.owned.felt);
+  // loot
+  loot.forEach(l => {
+    if (!l.taken && l.floor === player.floor && Math.abs(l.x - player.x) < 30) {
+      l.taken = true; S.carried += l.value;
+      say('Took the ' + l.label.toLowerCase() + ' — carrying $' + S.carried + '. Caught = dropped.');
+    }
+  });
+  // guards
+  guards.forEach(g => {
+    const K = NB.KINDS[g.kind];
+    const sameFloor = g.floor === player.floor;
+    const dist = Math.abs(g.x - player.x);
+    // hearing
+    if (player.noise > 0 && NB.hearsStep(g.kind, dist, player.noise, ph.masked, sameFloor, surf, player.mode)) {
+      g.state = 'investigate'; g.tx = player.x; g.floor = player.floor; g.memory = K.memory;
+      g.suspicion = Math.min(1, g.suspicion + dt * (player.mode === 'run' ? 0.9 : 0.45));
+      S.heard = true;
+    }
+    // sight: amber cone in facing direction, same floor
+    g.sees = sameFloor && dist < K.sight && Math.sign(player.x - g.x) === g.dir && dist > 8;
+    if (g.sees) { g.suspicion = Math.min(1, g.suspicion + dt * (1.6 - dist / K.sight)); S.seenEver = true; }
+    else g.suspicion = Math.max(0, g.suspicion - dt * 0.07);
+    if (g.suspicion >= 1 || (sameFloor && dist < 20 && g.suspicion > 0.5)) {
+      caught(K.name + ' has you — ' + (ph.masked ? 'seen, even in the toll.' : 'heard in the silence.'));
+      return;
+    }
+    // movement
+    let target = null, sp = K.speed * (1 + S.heat / 220);
+    if (g.state === 'investigate' || g.state === 'hunt') {
+      target = g.state === 'hunt' && g.suspicion > 0.6 ? player.x : g.tx;
+      sp *= 1.55; g.memory -= dt;
+      if (Math.abs(g.x - target) < 14 && g.memory <= 0 && g.state !== 'hunt') g.state = 'patrol';
+    }
+    if (target !== null && g.floor === player.floor || (target !== null && g.state === 'investigate')) {
+      g.dir = Math.sign(target - g.x) || g.dir;
+      g.x += g.dir * sp * dt;
+    } else {
+      g.x += g.dir * sp * dt;
+      if (g.x < TOWER.x + 40) g.dir = 1;
+      if (g.x > TOWER.x + TOWER.w - 40) g.dir = -1;
+    }
+    g.x = Math.max(TOWER.x + 24, Math.min(TOWER.x + TOWER.w - 24, g.x));
+  });
+  S.heat = Math.max(0, S.heat - dt * 0.35);
+}
+function noiseBurst(x, floor, radius, why) {
+  let heard = false;
+  guards.forEach(g => {
+    if (g.floor === floor && Math.abs(g.x - x) < radius + NB.KINDS[g.kind].hear * 0.4) {
+      g.state = 'investigate'; g.tx = x; g.suspicion = Math.min(1, g.suspicion + 0.3); heard = true;
+    }
+  });
+  if (heard) { S.heard = true; say(why + ' Heads turn.'); }
+}
+
+// ---------- drawing ----------
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function text(s, x, y, size, color, weight, align) {
+  ctx.font = (weight || 600) + ' ' + size + 'px system-ui, sans-serif';
+  ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(s, x, y);
+}
+function figure(x, y, color, dir, opts) {
+  opts = opts || {};
+  ctx.save(); ctx.translate(x, y); ctx.scale(dir, 1);
+  ctx.fillStyle = 'rgba(0,0,0,.18)'; ctx.beginPath(); ctx.ellipse(0, 2, 13, 4, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = color; // robe
+  ctx.beginPath(); ctx.moveTo(-9, 0); ctx.lineTo(-6, -34); ctx.quadraticCurveTo(0, -40, 6, -34); ctx.lineTo(9, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f2c99a'; ctx.beginPath(); ctx.arc(1, -40, 7, 0, 7); ctx.fill(); // head
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(0, -43, 8, Math.PI, 0); ctx.fill(); // hood/cap
+  if (opts.sack) { ctx.fillStyle = '#c9a227'; rr(-16, -30, 11, 14, 4); ctx.fill(); text('$', -10.5, -22, 10, '#5a4300', 800, 'center'); }
+  if (opts.staff) { ctx.strokeStyle = '#6b4a2a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(13, -46); ctx.stroke(); }
+  if (opts.bell) { ctx.fillStyle = '#d9a92b'; ctx.beginPath(); ctx.arc(12, -30, 5, 0, 7); ctx.fill(); }
+  ctx.restore();
+}
+function draw() {
+  const ph = phase();
+  // dawn sky backdrop
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#f7d9a8'); sky.addColorStop(0.55, '#f3e3c2'); sky.addColorStop(1, '#e8d3ae');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+  // headline bar
+  ctx.fillStyle = '#3a2415'; ctx.fillRect(0, 0, W, 56);
+  text('NINTHBELL', 16, 28, 27, '#ffd98a', 900);
+  const carried = Math.max(S.carried, tower.reliquary);
+  text('EVERY STEP RINGS — cross in the toll or drop the $' + carried + ' reliquary', 196, 28, 20.5, '#fff4de', 800);
+  text('TOWER ' + (S.tower + 1) + '/14', 1008, 28, 15, '#ffd98a', 800, 'right');
+
+  // tower shell
+  ctx.fillStyle = '#e9dcbf'; rr(TOWER.x - 6, TOWER.y - 6, TOWER.w + 12, TOWER.h + 12, 10); ctx.fill();
+  ctx.strokeStyle = '#8a6f4d'; ctx.lineWidth = 3; rr(TOWER.x - 6, TOWER.y - 6, TOWER.w + 12, TOWER.h + 12, 10); ctx.stroke();
+
+  for (let f = 3; f >= 0; f--) {
+    const y = floorY(f), sy = slabY(f);
+    // arched windows with dawn
+    for (let i = 0; i < 5; i++) {
+      const wx = TOWER.x + 56 + i * 148;
+      const wg = ctx.createLinearGradient(0, y + 8, 0, y + 84);
+      wg.addColorStop(0, '#ffe9b8'); wg.addColorStop(1, '#f7b96a');
+      ctx.fillStyle = wg;
+      ctx.beginPath(); ctx.moveTo(wx - 24, y + 84); ctx.lineTo(wx - 24, y + 34);
+      ctx.arc(wx, y + 34, 24, Math.PI, 0); ctx.lineTo(wx + 24, y + 84); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(122,90,55,.65)'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(wx, y + 10); ctx.lineTo(wx, y + 84); ctx.stroke();
+    }
+    // banners between windows
+    for (let i = 0; i < 4; i++) {
+      const bx2 = TOWER.x + 130 + i * 148;
+      ctx.fillStyle = ['#8c1f2f','#14635d','#7a4a8c','#b8862b'][(i + f) % 4];
+      ctx.beginPath(); ctx.moveTo(bx2 - 13, y + 12); ctx.lineTo(bx2 + 13, y + 12); ctx.lineTo(bx2 + 13, y + 62); ctx.lineTo(bx2, y + 50); ctx.lineTo(bx2 - 13, y + 62); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(bx2, y + 30, 6, 0, 7); ctx.fill();
+    }
+    // floor label
+    text('F' + (f + 1), TOWER.x + 8, y + 16, 12, '#7a5a37', 800);
+    // surface strips on the slab
+    for (let s = 0; s < 4; s++) {
+      const surf = tower.floors[f].strips[s], sx = TOWER.x + s * TOWER.w / 4;
+      ctx.fillStyle = NB.SURFACES[surf].color; ctx.fillRect(sx, sy, TOWER.w / 4, 16);
+      ctx.strokeStyle = 'rgba(60,40,20,.35)'; ctx.lineWidth = 1; ctx.strokeRect(sx, sy, TOWER.w / 4, 16);
+      if (surf !== 'stone') text(surf.toUpperCase() + (surf === 'gravel' ? ' · LOUD' : ' · CREAK'), sx + TOWER.w / 8, sy + 8, 10.5, '#fff8ea', 800, 'center');
+      if (surf === 'gravel') { ctx.fillStyle = 'rgba(255,255,255,.5)'; for (let d = 0; d < 14; d++) ctx.fillRect(sx + 8 + (d * 53) % (TOWER.w / 4 - 16), sy + 3 + (d * 7) % 10, 3, 3); }
+    }
+    // ladder
+    const lx = TOWER.x + tower.floors[f].ladderX * TOWER.w;
+    if (f < 3) {
+      ctx.strokeStyle = '#6b4a2a'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(lx - 9, sy); ctx.lineTo(lx - 9, slabY(f + 1)); ctx.moveTo(lx + 9, sy); ctx.lineTo(lx + 9, slabY(f + 1)); ctx.stroke();
+      ctx.lineWidth = 2;
+      for (let rY = sy - 12; rY > slabY(f + 1); rY -= 15) { ctx.beginPath(); ctx.moveTo(lx - 9, rY); ctx.lineTo(lx + 9, rY); ctx.stroke(); }
+    }
+  }
+
+  // the great bell + rope (top floor)
+  const bx = ropeX(), by = TOWER.y + 30;
+  ctx.strokeStyle = S.ropeCut ? '#b03a2e' : '#6b4a2a'; ctx.lineWidth = 3; ctx.setLineDash(S.ropeCut ? [5, 5] : []);
+  ctx.beginPath(); ctx.moveTo(bx, by + 48); ctx.lineTo(bx, slabY(3) - (S.ropeCut ? 46 : 6)); ctx.stroke(); ctx.setLineDash([]);
+  const swing = ph.masked ? Math.sin(S.time * 7) * 0.16 : Math.sin(S.time * 1.2) * 0.03;
+  ctx.fillStyle = '#6b4a2a'; ctx.fillRect(bx - 44, by - 14, 88, 9); // yoke beam
+  ctx.save(); ctx.translate(bx, by - 5); ctx.rotate(swing);
+  const bg = ctx.createLinearGradient(-28, 0, 28, 0);
+  bg.addColorStop(0, '#a87c14'); bg.addColorStop(0.45, '#e8bc3a'); bg.addColorStop(1, '#8a6508');
+  ctx.fillStyle = bg; ctx.beginPath();
+  ctx.moveTo(-8, 0); ctx.quadraticCurveTo(-24, 10, -25, 34); ctx.quadraticCurveTo(-26, 44, -31, 48);
+  ctx.lineTo(31, 48); ctx.quadraticCurveTo(26, 44, 25, 34); ctx.quadraticCurveTo(24, 10, 8, 0); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#6b4f06'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = '#5a4300'; ctx.beginPath(); ctx.arc(0, 52, 5, 0, 7); ctx.fill(); // clapper
+  ctx.restore();
+  if (ph.masked) { // toll rings
+    ctx.strokeStyle = 'rgba(201,151,31,.55)'; ctx.lineWidth = 3;
+    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(bx, by + 18, 44 + i * 26 + (S.time * 30 % 26), 0, 7); ctx.stroke(); }
+  }
+  text(S.ropeCut ? 'ROPE CUT' : 'BELL ROPE', bx - 6, slabY(3) - 70, 11, S.ropeCut ? '#b03a2e' : '#7a5a37', 800, 'center');
+
+  // exit door top-left
+  ctx.fillStyle = '#4a6b4a'; rr(TOWER.x + 14, slabY(3) - 62, 40, 62, 5); ctx.fill();
+  ctx.strokeStyle = '#2f4a2f'; ctx.lineWidth = 2; rr(TOWER.x + 14, slabY(3) - 62, 40, 62, 5); ctx.stroke();
+  text('EXIT', TOWER.x + 34, slabY(3) - 72, 12, '#2f4a2f', 900, 'center');
+  text('hold E', TOWER.x + 34, slabY(3) - 30, 10, '#eaffea', 700, 'center');
+
+  // loot
+  loot.forEach(l => {
+    if (l.taken) return;
+    const y = slabY(l.floor);
+    ctx.fillStyle = l.big ? '#c9a227' : '#9aa3ad';
+    rr(l.x - 13, y - 20, 26, 20, 4); ctx.fill();
+    ctx.strokeStyle = '#6b5510'; ctx.lineWidth = 2; rr(l.x - 13, y - 20, 26, 20, 4); ctx.stroke();
+    text('$', l.x, y - 10, 13, '#4a3800', 900, 'center');
+    text(l.label, l.x, y - 30, 10.5, '#6b5510', 800, 'center');
+  });
+  if (S.pebble && S.time < S.pebble.until) {
+    ctx.fillStyle = '#555'; ctx.beginPath(); ctx.arc(S.pebble.x, slabY(S.pebble.floor) - 4, 5, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(90,90,90,.6)'; ctx.beginPath(); ctx.arc(S.pebble.x, slabY(S.pebble.floor) - 4, 22 + (S.time * 40 % 18), 0, 7); ctx.stroke();
+  }
+
+  // guards: hearing circle, sight cone, body, label, suspicion
+  guards.forEach(g => {
+    const K = NB.KINDS[g.kind], y = slabY(g.floor);
+    if (g.kind === 'listener' || g.kind === 'tuner' || g.kind === 'anselm') {
+      ctx.strokeStyle = g.kind === 'anselm' ? 'rgba(140,31,47,.5)' : 'rgba(122,74,140,.4)';
+      ctx.setLineDash([6, 6]); ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(g.x, y - 4, K.hear * 0.62, 15, 0, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    }
+    // sight cone
+    ctx.fillStyle = g.sees ? 'rgba(220,60,40,.34)' : 'rgba(242,160,30,.40)';
+    ctx.beginPath(); ctx.moveTo(g.x, y - 38);
+    ctx.lineTo(g.x + g.dir * K.sight, y - 38 - 30); ctx.lineTo(g.x + g.dir * K.sight, y - 2);
+    ctx.closePath(); ctx.fill();
+    figure(g.x, y, KIND_COLOR[g.kind], g.dir, { staff: g.kind === 'anselm' || g.kind === 'keeper', bell: g.kind === 'ringer' });
+    const label = g.kind === 'anselm' ? 'BROTHER ANSELM' : K.name.toUpperCase();
+    ctx.font = '800 10.5px system-ui'; const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(255,248,234,.88)'; rr(g.x - tw / 2 - 5, y - 66, tw + 10, 15, 4); ctx.fill();
+    text(label, g.x, y - 58, 10.5, KIND_COLOR[g.kind], 800, 'center');
+    if (g.suspicion > 0.04) {
+      ctx.fillStyle = 'rgba(0,0,0,.25)'; rr(g.x - 18, y - 78, 36, 6, 3); ctx.fill();
+      ctx.fillStyle = g.suspicion > 0.7 ? '#d63a2a' : '#e08a1e'; rr(g.x - 18, y - 78, 36 * g.suspicion, 6, 3); ctx.fill();
+      text(g.suspicion > 0.7 ? '!' : '?', g.x + 24, y - 75, 15, '#d63a2a', 900, 'center');
+    }
+  });
+
+  // player + noise ring
+  const py = slabY(player.floor);
+  if (player.noise > 0) {
+    ctx.strokeStyle = ph.masked ? 'rgba(70,160,80,.75)' : 'rgba(214,58,42,.8)';
+    ctx.lineWidth = 3; ctx.setLineDash([8, 5]);
+    ctx.beginPath(); ctx.ellipse(player.x, py - 4, player.noise, 16 + player.noise * 0.06, 0, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    const hl = ph.masked ? 'MASKED BY THE TOLL' : 'HEARD ' + player.noise + 'px';
+    ctx.font = '900 11.5px system-ui'; const hw = ctx.measureText(hl).width;
+    ctx.fillStyle = 'rgba(255,248,234,.92)'; rr(player.x - hw / 2 - 6, py - 93, hw + 12, 17, 4); ctx.fill();
+    text(hl, player.x, py - 84, 11.5, ph.masked ? '#2f7a3a' : '#b03a2e', 900, 'center');
+  }
+  figure(player.x, py, '#14635d', player.dir, { sack: S.carried > 0 });
+  ctx.fillStyle = 'rgba(20,99,93,.92)'; rr(player.x - 26, py - 70, 52, 15, 4); ctx.fill();
+  text('YOU $' + S.carried, player.x, py - 62, 10.5, '#eafffa', 800, 'center');
+
+  drawRail(ph);
+  drawStrip(ph);
+  // footer spec strip
+  ctx.fillStyle = '#3a2415'; ctx.fillRect(0, 616, W, 24);
+  text(T.towers + ' towers · ' + T.guards + ' wardens · ' + T.kinds + ' kinds · ' + T.tools + ' tools · ' + T.stars + ' stars · $' + T.silver.toLocaleString() + ' silver · A/D move · Shift sneak · Space run · W/S ladder · Q toll · F cut · E exit',
+    512, 628, 12.5, '#ffd98a', 700, 'center');
+  if (S.msg && S.time < S.msgUntil) {
+    ctx.font = '700 14px system-ui'; const tw = Math.min(960, ctx.measureText(S.msg).width + 28);
+    ctx.fillStyle = 'rgba(58,36,21,.93)'; rr(378 - tw / 2, 508, tw, 26, 7); ctx.fill();
+    text(S.msg, 378, 521, 14, '#fff4de', 700, 'center');
+  }
+}
+function drawRail(ph) {
+  const x = 752, w = 256;
+  ctx.fillStyle = '#fff8ea'; rr(x, 64, w, 476, 10); ctx.fill();
+  ctx.strokeStyle = '#8a6f4d'; ctx.lineWidth = 2; rr(x, 64, w, 476, 10); ctx.stroke();
+  text(tower.name.toUpperCase(), x + 14, 86, 16, '#3a2415', 900);
+  text('tower ' + (S.tower + 1) + ' of 14 · par ' + tower.parTolls + ' tolls', x + 14, 106, 12, '#7a5a37', 700);
+  // toll meter — the heart of the game
+  const masked = ph.masked;
+  ctx.fillStyle = masked ? '#2f7a3a' : '#b03a2e'; rr(x + 12, 120, w - 24, 52, 8); ctx.fill();
+  text(masked ? 'THE BELL SPEAKS' : 'SILENCE — THEY LISTEN', x + w / 2, 138, 16.5, '#fff', 900, 'center');
+  text(S.ropeCut ? 'rope cut — no toll will come' : masked ? 'move now: no step is heard' : 'next toll in ' + Math.ceil(ph.untilToll) + 's — freeze or sneak', x + w / 2, 158, 12, '#ffe9c9', 700, 'center');
+  ctx.fillStyle = 'rgba(255,255,255,.35)'; rr(x + 22, 164, w - 44, 5, 2); ctx.fill();
+  ctx.fillStyle = '#fff'; rr(x + 22, 164, (w - 44) * Math.min(1, ph.frac), 5, 2); ctx.fill();
+  // KPIs
+  const kpis = [
+    ['CARRYING', '$' + S.carried, '#b03a2e'],
+    ['PURSE', '$' + S.purse, '#2f7a3a'],
+    ['HEAT', Math.round(S.heat) + '%', '#e08a1e'],
+    ['CAUGHT', S.caught + '×', '#3a2415']
+  ];
+  kpis.forEach((k, i) => {
+    const kx = x + 12 + (i % 2) * ((w - 24) / 2), ky = 186 + Math.floor(i / 2) * 54;
+    ctx.fillStyle = '#f3e3c2'; rr(kx, ky, (w - 32) / 2, 46, 7); ctx.fill();
+    text(k[0], kx + 10, ky + 13, 10.5, '#7a5a37', 800);
+    text(k[1], kx + 10, ky + 33, 19, k[2], 900);
+  });
+  // roster of this tower
+  let ry = 302;
+  text('WHO LISTENS HERE', x + 14, ry, 12, '#3a2415', 900); ry += 8;
+  const seen = {};
+  guards.forEach(g => { seen[g.kind] = (seen[g.kind] || 0) + 1; });
+  Object.keys(seen).forEach(kind => {
+    ry += 19;
+    ctx.fillStyle = KIND_COLOR[kind]; ctx.beginPath(); ctx.arc(x + 20, ry, 6, 0, 7); ctx.fill();
+    text(NB.KINDS[kind].name + (seen[kind] > 1 ? ' ×' + seen[kind] : ''), x + 34, ry, 12.5, '#3a2415', 800);
+    text(NB.KINDS[kind].note, x + 34, ry + 0, 0.1, '#fff', 400); // (note in rules below)
+  });
+  ry += 26;
+  ctx.strokeStyle = '#d8c49a'; ctx.beginPath(); ctx.moveTo(x + 12, ry - 12); ctx.lineTo(x + w - 12, ry - 12); ctx.stroke();
+  text('RULES OF THE TOWER', x + 14, ry, 12, '#3a2415', 900); ry += 20;
+  ['Amber cone = sight · dashed = hearing.',
+   'Gravel 158 · boards 92 · stone 34px.',
+   'Sneak halves · run ×1.8 · Anselm feels',
+   'running feet on his whole floor.',
+   'Exit seen/hunted = caught, loot drops.',
+   'Tools 1–6: $35 pebbles … $85 fork.'].forEach(line => {
+    text(line, x + 14, ry, 11.5, '#5a4326', 600); ry += 16;
+  });
+}
+function drawStrip(ph) {
+  const y = 548, h = 62, carried = Math.max(S.carried, tower.reliquary);
+  const opts = [
+    ['1', 'RING A FALSE TOLL (Q)', 'masked 3.5s now — keeper comes, heat +8%', '#2f7a3a'],
+    ['2', 'CUT THE ROPE (F) +$120', 'clapper yours — no toll ever masks you again', '#b03a2e'],
+    ['3', 'CROSS IN SILENCE', 'gravel betrays you — caught drops $' + carried, '#7a4a8c']
+  ];
+  opts.forEach((o, i) => {
+    const x = 16 + i * 336, w = 324;
+    ctx.fillStyle = '#fff8ea'; rr(x, y, w, h, 9); ctx.fill();
+    ctx.strokeStyle = o[3]; ctx.lineWidth = 2.5; rr(x, y, w, h, 9); ctx.stroke();
+    ctx.fillStyle = o[3]; ctx.beginPath(); ctx.arc(x + 26, y + h / 2, 16, 0, 7); ctx.fill();
+    text(o[0], x + 26, y + h / 2 + 1, 17, '#fff', 900, 'center');
+    text(o[1], x + 52, y + 20, 15, '#3a2415', 900);
+    text(o[2], x + 52, y + 42, 12, '#7a5a37', 700);
+  });
+}
+
+// ---------- screenshot presets: live mid-tower states, never a cold menu ----------
+const shot = new URLSearchParams(location.search).get('shot');
+function preset(n) {
+  if (n === '1') {           // cover: Anselm's stair, silence, carrying the reliquary on boards
+    loadTower(6, false); S.tollOffset = 8.4; S.heat = 34; S.purse = 265; S.owned.felt = false;
+    player.floor = 2; player.x = TOWER.x + 400; player.dir = 1; player.mode = 'walk';
+    const spots = [[2, 150, 1], [0, 560, -1], [2, 640, -1], [1, 250, 1], [3, 520, 1]];
+    guards.forEach((g, i) => { if (spots[i]) { g.floor = spots[i][0]; g.x = TOWER.x + spots[i][1]; g.dir = spots[i][2]; } });
+    S.carried = tower.reliquary; loot[0].taken = true;
+    guards.forEach((g, i) => { g.suspicion = [0.42, 0.15, 0, 0.6, 0.1][i] || 0; });
+    say('Silence. Anselm feels the boards. Next toll in 3s — freeze, or run his floor?');
+  } else if (n === '2') {    // the toll speaks: running gravel, masked
+    loadTower(2, false); S.tollOffset = 1.2; S.heat = 18; S.purse = 180;
+    player.floor = 1; player.x = TOWER.x + 430; player.dir = 1; player.mode = 'run';
+    S.carried = 175; loot[1].taken = true;
+    say('THE BELL SPEAKS — gravel under your feet and nobody hears a thing.');
+  } else if (n === '3') {    // rope cut: +$120, permanent silence, they hunt
+    loadTower(9, false); S.ropeCut = true; S.heat = 57; S.purse = 340;
+    player.floor = 3; player.x = ropeX() - 120; player.dir = -1; player.mode = 'sneak';
+    S.carried = tower.reliquary + 120; loot[0].taken = true;
+    guards.forEach(g => { g.state = 'hunt'; g.suspicion = Math.max(g.suspicion, 0.55); });
+    say('ROPE CUT +$120 — and now every floor is silence, forever. They hunt.');
+  } else if (n === '4') {    // last toll: false toll, tuner + Anselm closing
+    loadTower(13, false); S.tollOffset = 5.0; S.heat = 71; S.purse = 420;
+    S.owned.fork = true; S.falseTollUntil = 9999;
+    player.floor = 2; player.x = TOWER.x + 520; player.dir = 1; player.mode = 'run';
+    S.carried = tower.reliquary; loot[0].taken = true;
+    guards.forEach((g, i) => { g.suspicion = g.kind === 'tuner' ? 0.8 : g.kind === 'anselm' ? 0.65 : 0.3; });
+    say('FALSE TOLL — masked, but the tuner knows that note is wrong.');
+  } else { loadTower(0, false); }
+  // freeze a readable noise ring for the still
+  player.surface = surfaceAt(player.floor, player.x);
+  player.noise = NB.noiseRadius(player.surface, player.mode, !!S.owned.felt);
+  S.msgUntil = 9999;
+}
+preset(shot || '0');
+if (shot) { draw(); } else { requestAnimationFrame(step); }
+</script>
+</body>
+</html>
